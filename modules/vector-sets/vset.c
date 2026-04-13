@@ -799,6 +799,17 @@ int vectorSetFilterCallback(void *value, void *privdata) {
     return exprRun(expr,json,json_len);
 }
 
+/* VSIM score semantics (cosine-based vectors, normalized):
+ * - Raw HNSW distances[i] are used as: cosine_distance = distances[i]/2.
+ *   This is the same domain as EPSILON and MAXDIST.
+ * - WITHSCORES replies use similarity = 1.0 - distances[i]/2.0, i.e.
+ *   similarity = 1 - cosine_distance (range [0,1] for typical inputs).
+ * - MINSIM <s> is converted to a maximum cosine distance of (1.0 - s),
+ *   consistent with WITHSCORES.
+ * Threshold search over the HNSW candidate list is approximate (same as
+ * top-K): recall depends on EF and graph exploration, not exhaustive scan.
+ */
+
 /* Common path for the execution of the VSIM command both threaded and
  * not threaded. Note that 'ctx' may be normal context of a thread safe
  * context obtained from a blocked client. The locking that is specific
