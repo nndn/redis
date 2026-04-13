@@ -832,6 +832,15 @@ void VSIM_execute(RedisModuleCtx *ctx, struct vsetObject *vset,
     if (ef == 0) ef = VSET_DEFAULT_SEARCH_EF;
     if (count > ef) ef = count;
 
+    /* Threshold mode benefits from a larger candidate pool than strict top-K,
+     * since many neighbors may be skipped by the cutoff. */
+    if (use_threshold) {
+        unsigned long min_ef = count * 8;
+        if (min_ef < (unsigned long)VSET_DEFAULT_SEARCH_EF * 2)
+            min_ef = (unsigned long)VSET_DEFAULT_SEARCH_EF * 2;
+        if (ef < min_ef) ef = min_ef;
+    }
+
     int slot = hnsw_acquire_read_slot(vset->hnsw);
     if (ef > vset->hnsw->node_count) ef = vset->hnsw->node_count;
 
