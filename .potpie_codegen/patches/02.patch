@@ -1,0 +1,169 @@
+diff --git a/modules/vector-sets/vset.c b/modules/vector-sets/vset.c
+index fed3fb339..b50c8ad1e 100644
+--- a/modules/vector-sets/vset.c
++++ b/modules/vector-sets/vset.c
+@@ -818,7 +818,8 @@ int vectorSetFilterCallback(void *value, void *privdata) {
+ void VSIM_execute(RedisModuleCtx *ctx, struct vsetObject *vset,
+     float *vec, unsigned long count, float epsilon, unsigned long withscores,
+     unsigned long withattribs, unsigned long ef, exprstate *filter_expr,
+-    unsigned long filter_ef, int ground_truth)
++    unsigned long filter_ef, int ground_truth, int use_threshold,
++    float threshold_max_cos_dist)
+ {
+     /* In our scan, we can't just collect 'count' elements as
+      * if count is small we would explore the graph in an insufficient
+@@ -864,8 +865,13 @@ void VSIM_execute(RedisModuleCtx *ctx, struct vsetObject *vset,
+         RedisModule_ReplyWithArray(ctx, REDISMODULE_POSTPONED_LEN);
+
+     long long arraylen = 0;
+-    for (unsigned int i = 0; i < found && i < count; i++) {
+-        if (distances[i]/2 > epsilon) break;
++    for (unsigned int i = 0; i < found; i++) {
++        float cosdist = distances[i]/2;
++        if (cosdist > epsilon) break;
++        if (use_threshold && cosdist > threshold_max_cos_dist) continue;
++        if (!use_threshold && i >= count) break;
++        if (use_threshold && (unsigned long)arraylen >= count) break;
++
+         struct vsetNodeVal *nv = neighbors[i]->value;
+         RedisModule_ReplyWithString(ctx, nv->item);
+         arraylen++;
+@@ -925,7 +931,10 @@ void *VSIM_thread(void *arg) {
+     exprstate *filter_expr = targ[8];
+     unsigned long filter_ef = (unsigned long)targ[9];
+     unsigned long ground_truth = (unsigned long)targ[10];
++    int use_threshold = (int)(unsigned long)targ[11];
++    float threshold_max_cos_dist = *((float*)targ[12]);
+     RedisModule_Free(targ[4]);
++    RedisModule_Free(targ[12]);
+     RedisModule_Free(targ);
+
+     /* Lock the object and signal that we are no longer pending
+@@ -937,7 +946,8 @@ void *VSIM_thread(void *arg) {
+     RedisModuleCtx *ctx = RedisModule_GetThreadSafeContext(bc);
+
+     // Run the query.
+-    VSIM_execute(ctx, vset, vec, count, epsilon, withscores, withattribs, ef, filter_expr, filter_ef, ground_truth);
++    VSIM_execute(ctx, vset, vec, count, epsilon, withscores, withattribs, ef, filter_expr, filter_ef, ground_truth,
++        use_threshold, threshold_max_cos_dist);
+     pthread_rwlock_unlock(&vset->in_use_lock);
+
+     // Cleanup.
+@@ -947,7 +957,7 @@ void *VSIM_thread(void *arg) {
+     return NULL;
+ }
+
+-/* VSIM key [ELE|FP32|VALUES] <vector or ele> [WITHSCORES] [WITHATTRIBS] [COUNT num] [EPSILON eps] [EF exploration-factor] [FILTER expression] [FILTER-EF exploration-factor] */
++/* VSIM key [ELE|FP32|VALUES] <vector or ele> [WITHSCORES] [WITHATTRIBS] [COUNT num] [MAXDIST d | MINSIM s] [EPSILON eps] [EF exploration-factor] [FILTER expression] [FILTER-EF exploration-factor] */
+ int VSIM_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+     RedisModule_AutoMemory(ctx);
+
+@@ -967,6 +977,8 @@ int VSIM_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+     /* Things computed later. */
+     long long filter_ef = 0;
+     exprstate *filter_expr = NULL;
++    int use_threshold = 0;
++    float threshold_max_cos_dist = 0;
+
+     /* Get key and vector type */
+     RedisModuleString *key = argv[1];
+@@ -1088,6 +1100,49 @@ int VSIM_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+                 return RedisModule_ReplyWithError(ctx, "ERR invalid EPSILON");
+             }
+             j += 2;
++        } else if (!strcasecmp(opt, "MAXDIST") && j+1 < argc) {
++            if (use_threshold) {
++                RedisModule_Free(vec);
++                if (filter_expr) exprFree(filter_expr);
++                return RedisModule_ReplyWithError(ctx,
++                    "ERR MAXDIST and MINSIM are mutually exclusive");
++            }
++            double md;
++            if (RedisModule_StringToDouble(argv[j+1], &md) != REDISMODULE_OK) {
++                RedisModule_Free(vec);
++                if (filter_expr) exprFree(filter_expr);
++                return RedisModule_ReplyWithError(ctx, "ERR invalid MAXDIST");
++            }
++            if (md < 0) {
++                RedisModule_Free(vec);
++                if (filter_expr) exprFree(filter_expr);
++                return RedisModule_ReplyWithError(ctx, "ERR MAXDIST must be >= 0");
++            }
++            use_threshold = 1;
++            threshold_max_cos_dist = (float)md;
++            j += 2;
++        } else if (!strcasecmp(opt, "MINSIM") && j+1 < argc) {
++            if (use_threshold) {
++                RedisModule_Free(vec);
++                if (filter_expr) exprFree(filter_expr);
++                return RedisModule_ReplyWithError(ctx,
++                    "ERR MAXDIST and MINSIM are mutually exclusive");
++            }
++            double ms;
++            if (RedisModule_StringToDouble(argv[j+1], &ms) != REDISMODULE_OK) {
++                RedisModule_Free(vec);
++                if (filter_expr) exprFree(filter_expr);
++                return RedisModule_ReplyWithError(ctx, "ERR invalid MINSIM");
++            }
++            if (ms < 0 || ms > 1) {
++                RedisModule_Free(vec);
++                if (filter_expr) exprFree(filter_expr);
++                return RedisModule_ReplyWithError(ctx,
++                    "ERR MINSIM must be between 0 and 1 inclusive");
++            }
++            use_threshold = 1;
++            threshold_max_cos_dist = (float)(1.0 - ms);
++            j += 2;
+         } else if (!strcasecmp(opt, "EF") && j+1 < argc) {
+             if (RedisModule_StringToLongLong(argv[j+1], &ef) !=
+                 REDISMODULE_OK || ef <= 0 || ef > 1000000)
+@@ -1150,30 +1205,36 @@ int VSIM_RedisCommand(RedisModuleCtx *ctx, RedisModuleString **argv, int argc) {
+          * free slot if all the HNSW_MAX_THREADS slots are used. */
+         RedisModuleBlockedClient *bc = RedisModule_BlockClient(ctx,NULL,NULL,NULL,0);
+         pthread_t tid;
+-        void **targ = RedisModule_Alloc(sizeof(void*)*11);
++        void **targ = RedisModule_Alloc(sizeof(void*)*13);
+         targ[0] = bc;
+         targ[1] = vset;
+         targ[2] = vec;
+         targ[3] = (void*)count;
+         targ[4] = RedisModule_Alloc(sizeof(float));
+-        *((float*)targ[4]) = epsilon;
++        *((float*)targ[4]) = (float)epsilon;
+         targ[5] = (void*)(unsigned long)withscores;
+         targ[6] = (void*)(unsigned long)withattribs;
+         targ[7] = (void*)(unsigned long)ef;
+         targ[8] = (void*)filter_expr;
+         targ[9] = (void*)(unsigned long)filter_ef;
+         targ[10] = (void*)(unsigned long)ground_truth;
++        targ[11] = (void*)(unsigned long)use_threshold;
++        targ[12] = RedisModule_Alloc(sizeof(float));
++        *((float*)targ[12]) = threshold_max_cos_dist;
+         RedisModule_BlockedClientMeasureTimeStart(bc);
+         vset->thread_creation_pending++;
+         if (pthread_create(&tid,NULL,VSIM_thread,targ) != 0) {
+             vset->thread_creation_pending--;
+             RedisModule_AbortBlock(bc);
+             RedisModule_Free(targ[4]);
++            RedisModule_Free(targ[12]);
+             RedisModule_Free(targ);
+-            VSIM_execute(ctx, vset, vec, count, epsilon, withscores, withattribs, ef, filter_expr, filter_ef, ground_truth);
++            VSIM_execute(ctx, vset, vec, count, (float)epsilon, withscores, withattribs, ef, filter_expr, filter_ef, ground_truth,
++                use_threshold, threshold_max_cos_dist);
+         }
+     } else {
+-        VSIM_execute(ctx, vset, vec, count, epsilon, withscores, withattribs, ef, filter_expr, filter_ef, ground_truth);
++        VSIM_execute(ctx, vset, vec, count, (float)epsilon, withscores, withattribs, ef, filter_expr, filter_ef, ground_truth,
++            use_threshold, threshold_max_cos_dist);
+     }
+
+     return REDISMODULE_OK;
+@@ -2352,6 +2413,8 @@ int RedisModule_OnLoad(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
+         { .name = "withscores", .type = REDISMODULE_ARG_TYPE_PURE_TOKEN, .token = "WITHSCORES", .flags = REDISMODULE_CMD_ARG_OPTIONAL },
+         { .name = "withattribs", .type = REDISMODULE_ARG_TYPE_PURE_TOKEN, .token = "WITHATTRIBS", .flags = REDISMODULE_CMD_ARG_OPTIONAL },
+         { .name = "count", .type = REDISMODULE_ARG_TYPE_INTEGER, .token = "COUNT", .flags = REDISMODULE_CMD_ARG_OPTIONAL },
++        { .name = "max_cosine_distance", .type = REDISMODULE_ARG_TYPE_DOUBLE, .token = "MAXDIST", .flags = REDISMODULE_CMD_ARG_OPTIONAL },
++        { .name = "min_similarity", .type = REDISMODULE_ARG_TYPE_DOUBLE, .token = "MINSIM", .flags = REDISMODULE_CMD_ARG_OPTIONAL },
+         { .name = "max_distance", .type = REDISMODULE_ARG_TYPE_DOUBLE, .token = "EPSILON", .flags = REDISMODULE_CMD_ARG_OPTIONAL },
+         { .name = "search-exploration-factor", .type = REDISMODULE_ARG_TYPE_INTEGER, .token = "EF", .flags = REDISMODULE_CMD_ARG_OPTIONAL },
+         { .name = "expression", .type = REDISMODULE_ARG_TYPE_STRING, .token = "FILTER", .flags = REDISMODULE_CMD_ARG_OPTIONAL },
